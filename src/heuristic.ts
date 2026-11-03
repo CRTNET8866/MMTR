@@ -314,6 +314,18 @@ export function resolveRelativeDate(text: string, now: number, defaultDays = 30,
     return { dueAt: due, label: md[0], vague: false };
   }
 
+  // 1.8) 当天的钟点：中午/早上/下午/晚上。已经过去的钟点顺延到明天（以前会算出"过去时刻的约定"）
+  const clock = t.match(/(今天|明天|后天)?\s*(凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)/);
+  if (clock) {
+    const hourMap: Record<string, number> = { 凌晨: 5, 早上: 7, 上午: 9, 中午: 12, 下午: 15, 傍晚: 18, 晚上: 20, 夜里: 22 };
+    const dayOffset = clock[1] === '明天' ? 1 : clock[1] === '后天' ? 2 : 0;
+    const d = new Date(now);
+    const hour = hourMap[clock[2]];
+    let due = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayOffset, hour, 0, 0).getTime();
+    if (due <= now) due = new Date(d.getFullYear(), d.getMonth(), d.getDate() + dayOffset + 1, hour, 0, 0).getTime();
+    return { dueAt: due, label: clock[0].trim(), vague: false };
+  }
+
   // 2) 节日锚点
   if (/跨年/.test(t)) {
     const d = new Date(now);

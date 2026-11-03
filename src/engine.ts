@@ -17,6 +17,7 @@ import { createBrain, type Brain } from './llm.ts';
 import type {
   Affect,
   ConsolidationReport,
+  MemoryCandidate,
   CoreBlock,
   Exchange,
   IngestOptions,
@@ -34,6 +35,7 @@ import type {
   WakeState,
 } from './types.ts';
 import { matchAnchor } from './calendar.ts';
+import { resolveRelativeDate } from './heuristic.ts';
 import { activateAll, computeWeights, strengthLabel, timelineLabel, toView } from './decay.ts';
 import { deriveMood } from './mood.ts';
 import { duePhrase, promiseInfo, promiseRelationDelta, promiseMentionsPromise, shouldSurfacePromise } from './promise.ts';
@@ -46,6 +48,7 @@ import {
   embedQuery,
   embedRecord,
   invalidateByContradiction,
+  invalidateInferences,
   linkMemory,
   mergeInto,
   type CreateDeps,
@@ -174,6 +177,9 @@ export class MMTR {
     const rawText = userName + '：' + exchange.user + '\n' + personaName + '：' + exchange.assistant;
 
     for (const candidate of candidates) {
+      // 约定不再由机器从对话里猜：她要用 make_promise 工具自己记下来，才算约定
+      candidate.dueAt = null;
+      candidate.promiseState = 'none';
       if (!candidate.remember) {
         skipped.push({
           reason: candidate.reason || 'not-worth-remembering',
@@ -223,9 +229,17 @@ export class MMTR {
 
       this.db.tx(() => {
         insertMemory(this.db, record);
+        // 来源可信度单独落库（不进 INSERT 列表，旧库也能平滑升级）
+        this.db.run('UPDATE memories SET provenance = ? WHERE id = ?', [record.provenance ?? 'user_said', record.id]);
       });
       await embedRecord(this.deps, record);
       await linkMemory(this.deps, record, at);
+
+      // 他亲口说过的事，顺手把同主题上她自己的推断清掉
+      const cleaned = invalidateInferences(this.deps, record, at);
+      if (cleaned.invalidated.length > 0) {
+        this.log('info', '推断已被事实取代: ' + cleaned.invalidated.length + ' 条 (by ' + record.id + ')');
+      }
 
       if (candidate.contradicts) {
         const fresh = getMemory(this.db, record.id);
@@ -248,8 +262,8 @@ export class MMTR {
       memoryIds: stored.map((m) => m.id),
     });
 
-    // 这一轮如果在说「我们那天真的去了」，就把对应的约定判成兑现
-    const promisesKept = this.settlePromisesByText(exchange.user + '\n' + exchange.assistant, at);
+    // 兑现也归她自己：用 settle_promise 打勾。机器不再用词重叠硬匹配（误判太多）。
+    const promisesKept: string[] = [];
 
     return {
       stored,
@@ -323,7 +337,8 @@ export class MMTR {
   /* ========================= 唤醒 ========================= */
 
   async wake(at: number = nowMs(), options: { format?: 'quiet' | 'full' } = {}): Promise<WakeState> {
-    const session = await this.ensureSession(at);
+    // 唤醒是只读的：不能因为「被叫醒一次」就凭空开一个新会话（空会话会污染关系结算）
+    const session = this.peekSession(at);
     const relation = getRelationState(this.db, this.config, at);
 
     const lastRow = this.db.get(
@@ -358,11 +373,28 @@ export class MMTR {
     });
     const poolMap = new Map<string, MemoryRecord>();
     for (const r of [...recentRecords, ...strongRecords]) poolMap.set(r.id, r);
-    const ranked = this.rankRecords([...poolMap.values()], at);
+    const rankedRaw = this.rankRecords([...poolMap.values()], at);
+
+    // 近因保底：最近 24 小时里发生的事至少两条必须进唤醒块，不跟强度和寿命竞争。
+    // 没有这一条，旧的高情绪记忆（生日、前女友）会永远把「今天说过的话」挤出去。
+    const recentFloor = rankedRaw
+      .filter((h) => h.memory.createdAt >= at - this.config.retrieval.recencyDayHours * MS_HOUR)
+      .sort((a, b) => b.memory.createdAt - a.memory.createdAt)
+      .slice(0, 3);
+    const floorIds = new Set(recentFloor.map((h) => h.memory.id));
+    const ranked = [...recentFloor, ...rankedRaw.filter((h) => !floorIds.has(h.memory.id))];
 
     /* 日历共鸣 */
     const anchored = queryMemories(this.db, { limit: 2000, orderBy: 'created_at' }).filter(
-      (r) => r.calendarAnchor !== null,
+      (r) =>
+        r.calendarAnchor !== null &&
+        r.validTo === null &&
+        // 已经兑现/落空的约定不再往「今天会冒出来」里塞：账已经结清了
+        r.promiseState !== 'kept' &&
+        r.promiseState !== 'broken' &&
+        // 刚发生的事不可能是「纪念日」；周几类的锚点是猜的，也别当节日
+        r.calendarAnchor.kind !== 'weekly' &&
+        !(r.calendarAnchor.kind !== 'festival' && at - r.createdAt < 7 * MS_DAY),
     );
     const calendarLines: string[] = [];
     const calendarHits: typeof ranked = [];
@@ -499,6 +531,12 @@ export class MMTR {
       return { session: null, summaryMemoryId: null, relation: getRelationState(this.db, this.config, at), openThread: null };
     }
     const turns = getTurns(this.db, open.id);
+    // 空壳会话（0 轮，唤醒时点出来的）：不入账、不结算、不留痕。没有对话就没有关系增量。
+    if (turns.length === 0) {
+      this.db.run('DELETE FROM sessions WHERE id = ?', [open.id]);
+      this.log('debug', '丢弃空会话: ' + open.id);
+      return { session: null, summaryMemoryId: null, relation: getRelationState(this.db, this.config, at), openThread: null };
+    }
     const transcript = buildTranscript(turns, this.config.wake.personaName, this.config.wake.userName);
 
     const judge = transcript
@@ -585,6 +623,29 @@ export class MMTR {
     return session;
   }
 
+  /** 只读地拿当前会话：有就复用，没有就给一个不落库的临时句柄。 */
+  private peekSession(at: number): ReturnType<typeof rowToSession> & { id: string } {
+    const open = getOpenSession(this.db);
+    if (open) {
+      const row = this.db.get('SELECT last_turn_at FROM sessions WHERE id = ?', [open.id]);
+      const last = row && row.last_turn_at != null ? Number(row.last_turn_at) : open.startedAt;
+      const gapHours = (at - last) / MS_HOUR;
+      if (gapHours <= this.config.session.gapHours && at >= last) return open;
+    }
+    // 不落库的临时句柄：唤醒只读，没有对话就没有会话
+    return {
+      id: 'ghost_' + at,
+      startedAt: at,
+      endedAt: null,
+      turnCount: 0,
+      affect: null,
+      relationBefore: null,
+      relationAfter: null,
+      summaryMemoryId: null,
+      openThread: null,
+    } as ReturnType<typeof rowToSession> & { id: string };
+  }
+
   private nextTurn(sessionId: string): number {
     const row = this.db.get('SELECT MAX(turn) AS t FROM session_turns WHERE session_id = ?', [sessionId]);
     const max = row && row.t != null ? Number(row.t) : -1;
@@ -607,8 +668,12 @@ export class MMTR {
   }> {
     const scored = records.map((record) => {
       const weights = computeWeights(record, this.config, at);
-      const score =
+      let score =
         0.42 * weights.gist + 0.26 * weights.affect + 0.2 * record.importance + 0.12 * weights.fact;
+      // 近因加成：唤醒块里「今天早些时候」的事必须先被看见
+      const ageHours = (at - record.createdAt) / MS_HOUR;
+      const cfg = this.config.retrieval;
+      score *= ageHours <= cfg.recencyHalfDayHours ? cfg.recencyBoostToday : ageHours <= cfg.recencyDayHours ? cfg.recencyBoostDay : 1;
       return {
         memory: {
           ...record,
@@ -629,8 +694,13 @@ export class MMTR {
   private activateMemories(ids: string[], sessionId: string | null, turn: number, at: number): void {
     if (ids.length === 0) return;
     const records = getMemories(this.db, ids);
+    const cooldownMs = this.config.retrieval.activationCooldownSec * 1000;
     this.db.tx(() => {
       for (const record of records) {
+        // 冷却：同一轮渲染不该把显著性刷上去（wake/state 每几分钟就会跑一次）
+        if (record.lastFiredAt !== null && at - record.lastFiredAt < cooldownMs) continue;
+        // 唤醒渲染（turn=0）：同一场对话里同一条记忆只算一次「被想起」
+        if (turn === 0 && sessionId && this.activatedInSession(record.id, sessionId)) continue;
         const channels = activateAll(record, this.config, at, record.recallCount);
         const next: MemoryRecord = {
           ...record,
@@ -643,6 +713,14 @@ export class MMTR {
         recordActivation(this.db, { memoryId: record.id, sessionId, turn, at, kind: 'recall' });
       }
     });
+  }
+
+  private activatedInSession(memoryId: string, sessionId: string): boolean {
+    const row = this.db.get(
+      'SELECT 1 AS hit FROM activations WHERE memory_id = ? AND session_id = ? LIMIT 1',
+      [memoryId, sessionId],
+    );
+    return !!row;
   }
 
   private async findDuplicate(text: string, at: number): Promise<MemoryRecord | null> {
@@ -726,7 +804,11 @@ export class MMTR {
     if (s.length > 40) return false;
     // 2. 带动作/转述的是事件，不是身份
     if (/(说|问|表示|提到|告诉|来找|做了|答应|叮嘱|发现|觉得|担心|试探|聊|哭了|笑了|离开|回来)/.test(s)) return false;
-    if (/(没记住|忘了|问起|考我|考他|考我|盘问|考了|记不清|答对|答错|记得自己|那天|当时|后来)/.test(s)) return false;
+    if (/(没记住|忘了|问起|考我|考他|盘问|考了|记不清|答对|答错|记得自己|那天|当时|后来)/.test(s)) return false;
+    // 3. 带时间词的是当天的安排，不是「他是谁」——「明天要上课」曾经混进常驻块
+    if (/(明天|今天|昨天|后天|今晚|明早|今早|下周|下个月|一会儿|马上|等下|接下来|需要|要起|六点多|五点多|七点多|作息|早起|起床)/.test(s)) return false;
+    // 4. 带具体钟点/日期数字的是行程，不是身份
+    if (/\d{1,2}\s*点|\d{4}-\d{1,2}-\d{1,2}/.test(s)) return false;
     // 3. 必须命中「身份型」的硬格式
     const hard = [
       /生日[：:是]?\s*\d{1,2}\s*月\s*\d{1,2}/,
@@ -781,17 +863,22 @@ export class MMTR {
   resolvePromise(memoryId: string, outcome: 'kept' | 'broken'): MemoryView | null {
     const record = getMemory(this.db, memoryId);
     if (!record || record.promiseState === 'none') return null;
-    const at = nowMs();
+    // 幂等：同一种结局重复结算不再重复改关系
+    if (record.promiseState === outcome) return toView(record, this.config, nowMs());
     const kept = outcome === 'kept';
+    // 结算不可能发生在写入之前；时间戳自洽是账本的基本要求
+    const at = Math.max(nowMs(), record.createdAt + 1);
     const updated: MemoryRecord = {
       ...record,
       promiseState: outcome,
+      resolvedAt: at,
       note: (record.note ? record.note + ' | ' : '') + (kept ? '约定兑现' : '约定落空'),
       importance: kept ? clamp01(record.importance + 0.1 * (1 - record.importance)) : record.importance,
       importanceUpdatedAt: at,
     };
     this.db.tx(() => {
       updateMemory(this.db, updated);
+      this.db.run('UPDATE memories SET resolved_at = ? WHERE id = ?', [at, memoryId]);
       recordActivation(this.db, {
         memoryId,
         sessionId: record.sessionId,
@@ -809,6 +896,103 @@ export class MMTR {
     return toView(getMemory(this.db, memoryId) || updated, this.config, at);
   }
 
+  /**
+   * 她自己写下的约定（工具入口 make_promise）。
+   * 约定从「机器按词表猜」改成「她自己决定记」：她说了才算，机器不再硬匹配。
+   */
+  async makePromise(input: {
+    what: string;
+    due?: string | number | null;
+    at?: number;
+  }): Promise<{ ok: boolean; id?: string; dueAt?: number | null; error?: string }> {
+    const at = input.at ?? nowMs();
+    const what = String(input.what || '').trim();
+    if (!what) return { ok: false, error: '没说要记什么' };
+
+    let due: number | null = null;
+    const raw = input.due;
+    if (typeof raw === 'number' && Number.isFinite(raw)) due = raw;
+    else if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) due = parsed;
+      else {
+        const guess = resolveRelativeDate(
+          raw,
+          at,
+          this.config.promise.defaultDays,
+          this.config.promise.maxHorizonDays,
+        );
+        due = guess ? guess.dueAt : null;
+      }
+    }
+    // 时间校验：算到过去、或超过一个月，都不是她真想要的点 —— 当成"说不清"，走观察期
+    if (due !== null) {
+      const maxAhead = this.config.promise.maxHorizonDays * MS_DAY;
+      if (due <= at + 60 * 1000 || due - at > maxAhead) {
+        this.log('info', '约定的时间不可信(' + new Date(due).toISOString() + ')，改成观察期');
+        due = null;
+      }
+    }
+    // 说不出日子的约定也收下，给一个观察期，别逼她编日期
+    if (due === null) due = at + this.config.promise.defaultDays * MS_DAY;
+
+    // 同一个点多记一遍没意义：已有 pending 且时间相近、说法类似，就复用它
+    try {
+      const pending = queryMemories(this.db, { limit: 2000 }).filter(
+        (r) => r.promiseState === 'pending' && r.dueAt !== null,
+      );
+      const sameWord = (a: string, b: string) => {
+        const x = a.replace(/\s+/g, '');
+        const y = b.replace(/\s+/g, '');
+        if (!x || !y) return false;
+        if (x === y) return true;
+        const short = x.length <= y.length ? x : y;
+        const long = x.length > y.length ? x : y;
+        return long.includes(short.slice(0, Math.min(8, short.length)));
+      };
+      const twin = pending.find(
+        (r) => Math.abs((r.dueAt as number) - due!) <= 15 * 60 * 1000 && sameWord(r.gist || r.fact || '', what),
+      );
+      if (twin) {
+        this.log('info', '同一个约定了，复用 ' + twin.id);
+        return { ok: true, id: twin.id, dueAt: twin.dueAt as number };
+      }
+    } catch (error) {
+      this.log('warn', '约定去重失败: ' + String(error));
+    }
+
+    const candidate: MemoryCandidate = {
+      remember: true,
+      importance: 0.85,
+      owner: 'shared',
+      fact: truncate(what, 400),
+      gist: truncate(what, 120),
+      tag: '约定',
+      affect: null,
+      relationDelta: null,
+      tags: ['约定'],
+      entities: [],
+      themeKey: null,
+      calendarAnchor: null,
+      eventAt: null,
+      eventPrecision: 'unknown',
+      dueAt: due,
+      promiseState: 'pending',
+      contradicts: null,
+      provenance: 'assistant_claim',
+      reason: '她自己应下的约定',
+    };
+    const record = buildRecord(
+      { candidate, at, sessionId: this.peekSession(at).id, rawText: what, source: 'new_experience' },
+      this.config,
+    );
+    this.db.tx(() => insertMemory(this.db, record));
+    await embedRecord(this.deps, record);
+    await linkMemory(this.deps, record, at);
+    this.log('info', '她记下一条约定: ' + record.id + ' due ' + new Date(due).toISOString().slice(0, 16));
+    return { ok: true, id: record.id, dueAt: due };
+  }
+
   /** 列出还在等 / 已经落空的约定，供 CLI 与调试面板用。 */
   listPromises(state: 'pending' | 'kept' | 'broken' | 'all' = 'pending', limit = 50): MemoryView[] {
     const at = nowMs();
@@ -820,11 +1004,16 @@ export class MMTR {
   }
 
   /** 这一轮里说的话，可能已经把某条约定兑现了 —— 自动判定并结算。 */
-  private settlePromisesByText(text: string, at: number): string[] {
+  private settlePromisesByText(text: string, at: number, justWritten: string[] = []): string[] {
     if (!text.trim()) return [];
     const settled: string[] = [];
+    const fresh = new Set(justWritten);
     for (const record of queryMemories(this.db, { limit: 1000 })) {
       if (record.promiseState !== 'pending' || record.dueAt === null) continue;
+      // 到期时间早于写入时间的记录不可能是真约定（历史脏数据）
+      if (record.dueAt < record.createdAt) continue;
+      // 这一轮刚写下的约定不参与本轮结算：否则「说了要一起吃饭」当场就把约定兑现掉
+      if (fresh.has(record.id) || record.createdAt >= at) continue;
       // 只在到期日前后判定，太早说的话不算兑现
       const daysFromDue = (at - record.dueAt) / MS_DAY;
       // 允许提前 3 天就兑现（"上学前说一声"这种，早上做完中午才聊到）

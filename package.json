@@ -11,11 +11,13 @@
     "mmtr": "./src/cli.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./dsh-plugin": "./dsh-plugin/index.js"
   },
   "files": [
     "src",
     "docs",
+    "dsh-plugin",
     "README.md",
     "LICENSE"
   ],
@@ -32,6 +34,13 @@
     "forgetting-curve",
     "llm",
     "sqlite",
-    "zero-dependency"
-  ]
+    "zero-dependency",
+    "deepseek-harness",
+    "dsh-plugin",
+    "agent-tools"
+  ],
+  "dsh": {
+    "plugin": "./dsh-plugin/index.js",
+    "name": "mmtr-memory"
+  }
 }

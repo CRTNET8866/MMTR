@@ -94,9 +94,9 @@ test('启发式能认出约定', () => {
 test('承诺一律锁死在 L0，永不压缩', async () => {
   const ag = fresh();
   const t = nowMs() - 30 * MS_DAY;
-  const r = await ag.ingest({ user: '下周三我请你吃饭', assistant: '好啊，我记着了。', at: t });
-  assert.equal(r.stored.length, 1);
-  const m = getMemory(ag.db, r.stored[0].id)!;
+  const p = await ag.makePromise({ what: '下周三我请你吃饭', due: '下周三中午' , at: t });
+  assert.ok(p.id, '约定应当写入');
+  const m = getMemory(ag.db, p.id!)!;
   assert.equal(m.promiseState, 'pending');
   assert.ok(m.dueAt !== null);
   assert.equal(m.locked, true, '承诺必须锁死');
@@ -111,8 +111,8 @@ test('承诺一律锁死在 L0，永不压缩', async () => {
 test('唤醒态里有「还欠着的」一段', async () => {
   const ag = fresh();
   const t = nowMs();
-  const r = await ag.ingest({ user: '下周三我请你吃饭', assistant: '记着了。', at: t });
-  const due = getMemory(ag.db, r.stored[0].id)!.dueAt!;
+  const p = await ag.makePromise({ what: '下周三我请你吃饭', due: '下周三中午', at: t });
+  const due = getMemory(ag.db, p.id!)!.dueAt!;
   const wake = await ag.wake(due - 2 * MS_DAY);
   assert.ok(wake.promiseLines.length >= 1, '应列出在等的约定');
   assert.ok(wake.systemBlock.includes('还欠着的') || wake.systemBlock.includes('你还在等的事'));
@@ -123,8 +123,8 @@ test('唤醒态里有「还欠着的」一段', async () => {
 test('过期没兑现 → 巩固时判落空，关系有代价但不大', async () => {
   const ag = fresh();
   const t = nowMs() - 40 * MS_DAY;
-  const r = await ag.ingest({ user: '下周三我请你吃饭', assistant: '记着了。', at: t });
-  const id = r.stored[0].id;
+  const p = await ag.makePromise({ what: '下周三我请你吃饭', due: '明天中午', at: t });
+  const id = p.id!;
   const due = getMemory(ag.db, id)!.dueAt!;
   const before = (await ag.wake(t + 1000)).relation.dims.trust;
   const report = await ag.consolidate({}, due + 10 * MS_DAY);
@@ -138,8 +138,8 @@ test('过期没兑现 → 巩固时判落空，关系有代价但不大', async 
 test('兑现 → 关系奖励，重要性也抬升', async () => {
   const ag = fresh();
   const t = nowMs();
-  const r = await ag.ingest({ user: '下周三我请你吃饭', assistant: '记着了。', at: t });
-  const id = r.stored[0].id;
+  const p = await ag.makePromise({ what: '下周三我请你吃饭', due: '明天中午', at: t });
+  const id = p.id!;
   const before = getMemory(ag.db, id)!.importance;
   const beforeCloseness = (await ag.wake(t + 1000)).relation.dims.closeness;
   const view = ag.resolvePromise(id, 'kept');
@@ -151,18 +151,22 @@ test('兑现 → 关系奖励，重要性也抬升', async () => {
   ag.close();
 });
 
-test('说到做到了会自动结算', async () => {
+test('说了不算兑现：自动结算已关闭，必须显式结算', async () => {
   const ag = fresh();
   const t = nowMs();
-  const r = await ag.ingest({ user: '下周三我请你吃饭', assistant: '记着了。', at: t });
-  const id = r.stored[0].id;
+  const p = await ag.makePromise({ what: '下周三我请你吃饭', due: '明天中午', at: t });
+  const id = p.id!;
   const due = getMemory(ag.db, id)!.dueAt!;
   const followUp = await ag.ingest({
     user: '下周三我请你吃饭那事，我们现在就去吧',
-    assistant: '走，本鱼饿了。',
+    assistant: '走，饿了。',
     at: due,
   });
-  assert.ok((followUp.promisesKept || []).includes(id), '应自动判定兑现');
-  assert.equal(getMemory(ag.db, id)!.promiseState, 'kept');
+  // 生产上关掉了"靠文本猜兑现"，避免把叙述当成兑现（宁可漏掉也不能错记）
+  assert.equal((followUp.promisesKept || []).length, 0, '不应靠文本自动判定兑现');
+  assert.equal(getMemory(ag.db, id)!.promiseState, 'pending', '仍应保持 pending');
+  // 显式结算才是唯一路径
+  const v = ag.resolvePromise(id, 'kept');
+  assert.ok(v && v.promiseState === 'kept', '显式结算应生效');
   ag.close();
 });

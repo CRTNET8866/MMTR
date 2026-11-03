@@ -31,6 +31,8 @@ export interface MemoryQuery {
 
 export function insertMemory(db: Db, record: MemoryRecord): void {
   db.run(MEMORY_INSERT_SQL, memoryParams(record));
+  // provenance 不进 INSERT 列表（旧库平滑升级），但每条都必须写清楚它是怎么来的
+  db.run('UPDATE memories SET provenance = ? WHERE id = ?', [record.provenance ?? 'user_said', record.id]);
 }
 
 export function updateMemory(db: Db, record: MemoryRecord): void {

@@ -16,6 +16,7 @@ import type {
   MemoryRecord,
   Owner,
   PromiseState,
+  Provenance,
   RelationDelta,
   TimePrecision,
   MemorySource,
@@ -76,7 +77,9 @@ CREATE TABLE IF NOT EXISTS memories (
   embedding_model TEXT,
   compression_count INTEGER NOT NULL DEFAULT 0,
   importance_log TEXT NOT NULL DEFAULT '[]',
-  note TEXT
+  note TEXT,
+  provenance TEXT NOT NULL DEFAULT 'user_said',
+  resolved_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_mem_created ON memories(created_at);
@@ -187,6 +190,7 @@ export class Db {
     }
     this.handle = new DatabaseSync(filePath);
     this.handle.exec(SCHEMA_SQL);
+    migrateSchema(this);
   }
 
   exec(sql: string): void {
@@ -257,6 +261,19 @@ export class Db {
 
 /* ---------- 行 <-> 记录 ---------- */
 
+/** 旧库升级：只加列，不动数据。 */
+export function migrateSchema(db: Db): void {
+  const cols = new Set(db.all('PRAGMA table_info(memories)').map((r) => String(r.name)));
+  const add: Array<[string, string]> = [
+    ['provenance', "TEXT NOT NULL DEFAULT 'user_said'"],
+    ['resolved_at', 'INTEGER'],
+  ];
+  for (const [name, spec] of add) {
+    if (cols.has(name)) continue;
+    db.run('ALTER TABLE memories ADD COLUMN ' + name + ' ' + spec);
+  }
+}
+
 export function rowToMemory(row: Record<string, unknown>): MemoryRecord {
   const num = (v: unknown, d = 0): number => (typeof v === 'number' ? v : v == null ? d : Number(v));
   const str = (v: unknown, d = ''): string => (v == null ? d : String(v));
@@ -310,6 +327,8 @@ export function rowToMemory(row: Record<string, unknown>): MemoryRecord {
     lastFiredAt: optNum(row.last_fired_at),
     fireCount24h: num(row.fire_count_24h),
     source: str(row.source, 'new_experience') as MemorySource,
+    provenance: ((str(row.provenance, 'user_said') || 'user_said') as Provenance),
+    resolvedAt: optNum(row.resolved_at),
     readOnly: num(row.read_only) === 1,
     validFrom: num(row.valid_from),
     validTo: optNum(row.valid_to),

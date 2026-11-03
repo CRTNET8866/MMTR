@@ -168,6 +168,15 @@ export async function retrieve(
       score += GRAPH_BONUS * (node ? node.score : 0);
     }
 
+    // 近因加成：今天说过的话必须能被看见 —— 没有时间窗，旧的高情绪记忆会永远压住它
+    const ageHours = (now - record.createdAt) / 3600000;
+    const recency =
+      ageHours <= cfg.recencyHalfDayHours ? cfg.recencyBoostToday : ageHours <= cfg.recencyDayHours ? cfg.recencyBoostDay : 1;
+    if (recency > 1) {
+      score *= recency;
+      reasons.push('近因×' + recency);
+    }
+
     const penalties = cfg.penaltys;
     if (inhibitedIds.has(record.id)) {
       score -= penalties.lateralInhibition;
@@ -264,12 +273,15 @@ function persistActivations(
   const { db, config } = deps;
   const sessionId = options.sessionId ?? null;
   const turn = options.turn ?? 0;
+  const cooldownMs = config.retrieval.activationCooldownSec * 1000;
 
   db.tx(() => {
     for (const hit of hits) {
       const record = hit.memory;
       const fresh = getMemories(db, [record.id])[0];
       if (!fresh) continue;
+      // 冷却：拼一次 prompt 不是一次回忆，别让渲染自己把显著性刷满
+      if (fresh.lastFiredAt !== null && now - fresh.lastFiredAt < cooldownMs) continue;
       const nextChannels = activateAll(fresh, config, now, fresh.recallCount);
       const updated: MemoryRecord = {
         ...fresh,

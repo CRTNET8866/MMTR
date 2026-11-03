@@ -1,5 +1,5 @@
 /* ============================================================================
- * MMTR · 类型契约 (types.ts)
+ * MMTR 记忆库 · 类型契约 (types.ts)
  *
  * 这里定义系统的全部数据形状。所有模块共享这一份契约，改动必须同步文档。
  * ==========================================================================*/
@@ -135,6 +135,9 @@ export interface ImportanceLogEntry {
   why: string;
 }
 
+/** 这条记忆是怎么来的：他亲口说的 / 她自己说的 / 她自己的推断 */
+export type Provenance = 'user_said' | 'assistant_claim' | 'inference';
+
 export interface MemoryRecord {
   id: string;
   owner: Owner;
@@ -174,6 +177,10 @@ export interface MemoryRecord {
   fireCount24h: number;
 
   source: MemorySource;
+  /** 来源可信度。推断类不可当作事实源，也不该抢检索注意力 */
+  provenance?: Provenance;
+  /** 约定被结算的时刻（kept/broken），必须 >= createdAt */
+  resolvedAt?: number | null;
   /** 压缩态默认只读，禁止被当作事实源二次抽取 */
   readOnly: boolean;
 
@@ -273,6 +280,8 @@ export interface MemoryCandidate {
   dueAt?: number | null;
   /** 前瞻记忆状态，缺省 none */
   promiseState?: PromiseState;
+  /** 抽取器标注的来源可信度，缺省 user_said */
+  provenance?: Provenance;
   /** 与该旧记忆冲突的事实描述（由抽取器给出，用于建 contradicts 边） */
   contradicts: string | null;
   reason?: string;

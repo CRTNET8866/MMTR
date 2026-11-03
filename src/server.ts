@@ -17,6 +17,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { MMTR } from './engine.ts';
 import type { Owner, RetrievalQuery } from './types.ts';
 import { formatDateTime, truncate } from './util.ts';
+import { heartbeatTick, loadHeartbeatState } from './heartbeat.ts';
 
 const HOST = String(process.env.MMTR_HOST || argOf('--host') || '127.0.0.1');
 const PORT = Number(argOf('--port') || process.env.MMTR_PORT || 7411);
@@ -135,6 +136,8 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
         'GET  /core   |  POST /core  {key, title, content, mutable?}',
         'GET  /promises?state=pending|kept|broken|all',
         'POST /promise/:id {outcome: kept|broken}',
+        'GET  /heartbeat',
+        'POST /heartbeat/tick {dryRun?, force?}',
         'GET  /stats',
         'GET  /export',
       ],
@@ -313,6 +316,15 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
     return;
   }
 
+  if (path === '/promise' && method === 'POST') {
+    const body = await readBody(req);
+    const what = str(body.what);
+    const due = body.due === undefined || body.due === null ? null : (typeof body.due === 'number' ? body.due : str(body.due));
+    const r = await ag.makePromise({ what, due, at: num(body.at) });
+    send(res, r.ok ? 200 : 400, r);
+    return;
+  }
+
   if (path.startsWith('/promise/') && method === 'POST') {
     const id = path.slice('/promise/'.length);
     const body = await readBody(req);
@@ -323,6 +335,21 @@ async function route(req: IncomingMessage, res: ServerResponse, url: URL): Promi
       return;
     }
     send(res, 200, { id: v.id, state: v.promiseState, gist: v.gist, importance: v.importance });
+    return;
+  }
+
+  if (path === '/heartbeat' && method === 'GET') {
+    send(res, 200, { config: ag.config.heartbeat, state: loadHeartbeatState(ag.config) });
+    return;
+  }
+
+  if (path === '/heartbeat/tick' && method === 'POST') {
+    const body = await readBody(req);
+    const result = await heartbeatTick(ag.config, {
+      dryRun: body.dryRun === true,
+      force: body.force === true,
+    });
+    send(res, 200, result);
     return;
   }
 
@@ -348,13 +375,72 @@ const server = createServer((req, res) => {
   });
 });
 
+/* ---------------- 日常维护：过期约定结算 + 超大时才压缩 ---------------- */
+async function housekeeping(): Promise<void> {
+  try {
+    // 1) 过期还没结算的约定 → broken（以前只有 consolidate 会做，而它几乎不跑）
+    const pending = ag.listPromises('pending', 200);
+    let broke = 0;
+    for (const p of pending) {
+      if (p.dueAt === null || p.dueAt === undefined) continue;
+      const grace = Math.max(0, ag.config.promise.graceDays) * 86400000;
+      if (Date.now() > Number(p.dueAt) + grace) {
+        try {
+          ag.resolvePromise(p.id, 'broken');
+          broke += 1;
+        } catch (error) {
+          console.error('[维护] 结算失败 ' + p.id + ' ' + String(error));
+        }
+      }
+    }
+    if (broke > 0) console.log('[维护] 过期约定结算 ' + broke + ' 条');
+
+    // 2) 压缩：默认关闭；要开必须显式设置 MMTR_AUTO_COMPRESS=1
+    const AUTO_COMPRESS = String(process.env.MMTR_AUTO_COMPRESS || '') === '1';
+    const row = ag.db.get('SELECT COUNT(*) AS n FROM memories') as { n?: number } | undefined;
+    const count = Number(row?.n || 0);
+    if (AUTO_COMPRESS && count >= 1500) {
+      const report = await ag.consolidate({}, Date.now());
+      console.log('[维护] 压缩完成，动了 ' + ((report && report.compressed) || []).length + ' 条（当前 ' + count + ' 条）');
+    }
+  } catch (error) {
+    console.error('[维护] 失败: ' + String((error as Error).message || error));
+  }
+}
+
 server.listen(PORT, HOST, () => {
-  console.log('MMTR已启动: http://' + HOST + ':' + PORT);
+  console.log('MMTR 记忆库已启动: http://' + HOST + ':' + PORT);
   console.log('  数据库   ' + ag.db.path);
   console.log('  LLM      ' + ag.brain.name + (ag.brain.llmBacked ? '' : '（未连接，走启发式）'));
   console.log('  嵌入     ' + ag.embed.name);
   console.log('  鉴权     ' + (TOKEN ? '已启用' : '未启用（仅监听本机时建议保持关闭）'));
+  startHeartbeat();
+  // 每 10 分钟维护一次（过期约定、超大压缩）
+  const hk = setInterval(() => { void housekeeping(); }, 10 * 60 * 1000);
+  hk.unref?.();
+  void housekeeping();
+  console.log('  维护     每 10 分钟结算过期约定（自动压缩已关闭）');
 });
+
+/** 主动开口心跳：常驻自己的节奏，与会话是否被打开无关。 */
+function startHeartbeat(): void {
+  const hb = ag.config.heartbeat;
+  if (!hb.enabled) {
+    console.log('  主动开口 已关闭');
+    return;
+  }
+  const intervalMs = Math.max(15, Number(hb.tickSeconds) || 60) * 1000;
+  const timer = setInterval(() => {
+    heartbeatTick(ag.config).then(
+      (result) => {
+        if (result.spoke) console.log('[心跳] 她开口了 -> ' + (result.sessionId || ''));
+      },
+      (error) => console.error('[心跳] 失败: ' + String((error as Error).message || error)),
+    );
+  }, intervalMs);
+  timer.unref?.();
+  console.log('  主动开口 开（冷 ' + hb.idleMinutes + ' 分钟 -> 一次，每天最多 ' + hb.maxPerDay + ' 次）');
+}
 
 function shutdown(): void {
   console.log('\n正在关闭...');

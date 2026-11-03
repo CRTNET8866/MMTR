@@ -19,6 +19,7 @@ import type {
   MemoryRecord,
   MemoryLevel,
   MemorySource,
+  Provenance,
   RelationDelta,
 } from './types.ts';
 import { applyActivation, floorLevelForImportance } from './decay.ts';
@@ -46,11 +47,17 @@ export interface BuildSpec {
 
 /* ---------- 通道初值 ---------- */
 
-export function initialChannels(c: MemoryCandidate, at: number): Record<Channel, ChannelState> {
+export function initialChannels(
+  c: MemoryCandidate,
+  at: number,
+  dampAffect = false,
+): Record<Channel, ChannelState> {
   const imp = clamp01(c.importance);
-  const affectStrength = c.affect
+  const raw = c.affect
     ? clamp01(0.3 + 0.7 * clamp01((Math.abs(c.affect.valence) + c.affect.arousal) / 2))
     : 0.16;
+  // 推断类记忆的情绪色要打折：她的猜测不该比事实更"上头"，否则会反复自我强化
+  const affectStrength = dampAffect ? raw * 0.45 : raw;
   return {
     fact: { strength: round(clamp01(0.28 + 0.62 * imp), 4), updatedAt: at },
     gist: { strength: round(clamp01(0.34 + 0.6 * imp), 4), updatedAt: at },
@@ -62,13 +69,23 @@ export function initialChannels(c: MemoryCandidate, at: number): Record<Channel,
 
 export function buildRecord(spec: BuildSpec, config: MMTRConfig): MemoryRecord {
   const c = spec.candidate;
-  const importance = clamp01(spec.pin ? Math.max(c.importance, config.write.pinImportance) : c.importance);
+  const provenance: Provenance = c.provenance ?? 'user_said';
+  const isInference = provenance === 'inference';
+  const base = clamp01(spec.pin ? Math.max(c.importance, config.write.pinImportance) : c.importance);
+  // 推断不是事实：重要性封顶，免得她的猜测抢走检索注意力并自我强化
+  const importance = isInference ? Math.min(base, config.write.inferenceImportanceCap) : base;
   // 承诺/约定一律锁死原文：她不能忘掉自己答应过什么，那是关系的地基
   const isPromise = c.dueAt !== null && c.dueAt !== undefined;
-  const locked = spec.pin === true || importance >= config.write.lockImportance || isPromise;
-  // 约定没有压缩下限可言：它永远是 L0
-  const floorLevel: MemoryLevel = isPromise ? 0 : floorLevelForImportance(importance, config);
-  const rawRetained = locked || importance >= config.write.rawRetainMin;
+  const locked = spec.pin === true || (!isInference && importance >= config.write.lockImportance) || isPromise;
+  // 约定没有压缩下限可言：它永远是 L0；推断类必须比事实更早模糊
+  const floorLevel: MemoryLevel = isInference
+    ? (Math.max(1, floorLevelForImportance(importance, config)) as MemoryLevel)
+    : isPromise
+      ? 0
+      : floorLevelForImportance(importance, config);
+  const forceRaw = config.write.rawForceTags.indexOf(normalizeTag(c.tag)) >= 0;
+  const rawRetained =
+    !isInference && (locked || forceRaw || importance >= config.write.rawRetainMin);
 
   return {
     id: newId('mem'),
@@ -85,7 +102,7 @@ export function buildRecord(spec: BuildSpec, config: MMTRConfig): MemoryRecord {
     tag: normalizeTag(c.tag),
     raw: rawRetained ? truncate(spec.rawText, 4000) : truncate(spec.rawText, 400),
     rawRetained,
-    channels: initialChannels(c, spec.at),
+    channels: initialChannels(c, spec.at, isInference),
     affect: c.affect,
     relationDelta: c.relationDelta,
     importance: round(importance, 4),
@@ -94,6 +111,8 @@ export function buildRecord(spec: BuildSpec, config: MMTRConfig): MemoryRecord {
     lastFiredAt: null,
     fireCount24h: 0,
     source: spec.source ?? 'new_experience',
+    provenance,
+    resolvedAt: null,
     readOnly: false,
     validFrom: spec.at,
     validTo: null,
@@ -139,6 +158,11 @@ export async function embedRecord(deps: CreateDeps, record: MemoryRecord): Promi
     const [vec] = await deps.embed.embed([embeddingText(record)]);
     if (!vec) return null;
     deps.vectors.put(record.id, vec, deps.embed.name);
+    // 向量来源必须落库：换模型时不记录，新旧向量就会混在一个空间里静默变差
+    if (record.embeddingModel !== deps.embed.name) {
+      record.embeddingModel = deps.embed.name;
+      deps.db.run('UPDATE memories SET embedding_model = ? WHERE id = ?', [deps.embed.name, record.id]);
+    }
     return vec;
   } catch {
     return null;
@@ -431,4 +455,51 @@ export function buildSessionSummaryRecord(
     config,
   );
   return record;
+}
+
+/* ---------- 推断与事实的冲突消解 ---------- */
+
+export interface InferenceCleanup {
+  invalidated: string[];
+}
+
+/**
+ * 新写入一条「他亲口说过」的记忆时，把同主题上她自己的推断清掉。
+ * 不删原文：valid_to 打时间戳，仍然可查，只是不再是「现在的事实」。
+ * 这是幻觉固化的解药 —— 她的猜测不能留下来跟真相抢位置。
+ */
+export function invalidateInferences(deps: CreateDeps, record: MemoryRecord, now: number): InferenceCleanup {
+  const { db, config, vectors } = deps;
+  if ((record.provenance ?? 'user_said') === 'inference') return { invalidated: [] };
+
+  const pool = new Set<string>();
+  if (deps.embed.name !== 'none') {
+    const vec = vectors.get(record.id);
+    if (vec) {
+      for (const hit of vectors.search(vec, 8, allValidIds(db))) {
+        if (hit.id !== record.id && hit.score >= config.write.inferenceConflictSimilarity) pool.add(hit.id);
+      }
+    }
+  }
+  if (record.themeKey) {
+    const rows = db.all(
+      'SELECT id FROM memories WHERE valid_to IS NULL AND id != ? AND theme_key = ? LIMIT 12',
+      [record.id, record.themeKey],
+    );
+    for (const row of rows) pool.add(String(row.id));
+  }
+  if (pool.size === 0) return { invalidated: [] };
+
+  const invalidated: string[] = [];
+  const others = getMemories(db, [...pool]);
+  db.tx(() => {
+    for (const other of others) {
+      if (!other || other.validTo !== null) continue;
+      if ((other.provenance ?? 'user_said') !== 'inference') continue;
+      db.run('UPDATE memories SET valid_to = ?, invalidated_by = ? WHERE id = ?', [now, record.id, other.id]);
+      upsertEdge(db, { fromId: record.id, toId: other.id, type: 'contradicts', weight: 0.6, at: now });
+      invalidated.push(other.id);
+    }
+  });
+  return { invalidated };
 }

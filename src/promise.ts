@@ -134,7 +134,7 @@ export function promiseRelationDelta(
 }
 
 /** 判定「新的这一轮对话是否兑现了某条约定」的粗略文本匹配。 */
-const PROMISE_STOP = /^(他|她|我|你|的|了|说|就|还|也|很|一|个|这|那|是|要|会|把|给|着|过|下|上|里|和|跟|去|来)$/;
+const PROMISE_STOP = /^(他|她|我|你|TA|的|了|说|就|还|也|很|一|个|这|那|是|要|会|把|给|着|过|下|上|里|和|跟|去|来)$/;
 
 function promiseTokens(text: string): string[] {
   const raw = String(text || '')
