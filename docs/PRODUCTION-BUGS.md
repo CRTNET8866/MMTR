@@ -1,5 +1,7 @@
 # Production bug report — MMTR memory core
 
+> **English** ｜ [中文](PRODUCTION-BUGS.zh-CN.md)
+
 Field report from a long-running deployment (an always-on companion agent, ~2 months of daily use,
 ~850 memories, 12–15 sessions/day). Every item below was observed in production data, not hypothesised.
 Personal content, identities and infrastructure details have been removed; only the engineering
