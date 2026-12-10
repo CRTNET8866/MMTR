@@ -1,6 +1,6 @@
 # MMTR — Memorable Memory To Remember
 
-[![支持作者](https://img.shields.io/badge/支持作者-来%20KE1%20工具站-ff6b6b?style=flat-square)](https://ketool.club/?from=github-mmtr)
+[![支持作者](https://img.shields.io/badge/支持作者-来%20KE1%20工具站-ff6b6b?style=flat-square)](https://ketool.club/support?from=github-mmtr)
 
 > 记忆核心 + DSH 插件 ｜ 实测缺陷报告：[中文](docs/PRODUCTION-BUGS.zh-CN.md) ｜ [English](docs/PRODUCTION-BUGS.md)
 
@@ -275,7 +275,7 @@ MMTR 自带一个 DSH 插件，把同一套核心包成六个 agent 工具。
 
 ## 支持作者
 
-这个项目是 MIT 开源、完全免费的。如果它帮你省了时间，欢迎来 **[KE1 工具站](https://ketool.club/?from=github-mmtr)** 看看 ——
+这个项目是 MIT 开源、完全免费的。如果它帮你省了时间，欢迎来 **[KE1 工具站](https://ketool.club/support?from=github-mmtr)** 看看 ——
 那里有几个我每天在用的工具：教育教学资源下载、琴谱下载、PDF 加水印，免费的直接用，
 付费的按积分算，就当请我喝杯咖啡。
 
