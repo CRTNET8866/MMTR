@@ -1,5 +1,7 @@
 # MMTR — Memorable Memory To Remember
 
+[![支持作者](https://img.shields.io/badge/支持作者-来%20KE1%20工具站-ff6b6b?style=flat-square)](https://ketool.club/?from=github-mmtr)
+
 > 记忆核心 + DSH 插件 ｜ 实测缺陷报告：[中文](docs/PRODUCTION-BUGS.zh-CN.md) ｜ [English](docs/PRODUCTION-BUGS.md)
 
 [![test](https://github.com/CRTNET8866/MMTR/actions/workflows/test.yml/badge.svg)](https://github.com/CRTNET8866/MMTR/actions/workflows/test.yml)
@@ -13,6 +15,14 @@ MMTR 不是向量数据库，也不是 RAG 管线。它试图回答一个更窄�
 它把「记忆」当成一个有物理量的东西——有强度、有半衰期、有情绪色、会互相牵连、会被想起而变亮、会因为太久没被想起而塌缩成一句感觉。核心命题是：**记忆的价值不在存住多少，而在忘掉之后还剩下什么。**
 
 零依赖，Node ≥ 22.5（用内置 `node:sqlite`），单文件数据库，可以被任意 agent / 应用嵌进去。
+
+## 支持作者
+
+这个项目是 MIT 开源、完全免费的。如果它帮你省了时间，欢迎来 **[KE1 工具站](https://ketool.club/?from=github-mmtr)** 看看 ——
+那里有几个我每天在用的工具：教育教学资源下载、琴谱下载、PDF 加水印，免费的直接用，
+付费的按积分算，就当请我喝杯咖啡。
+
+不花钱的支持同样有用：⭐ Star 这个仓库、提 Issue 报 Bug、把项目转给用得上的人。
 
 ---
 
